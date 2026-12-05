@@ -3,7 +3,7 @@ name: Update YouTube M3U8
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 * * * *"
+    - cron: "37 * * * *"
 
 permissions:
   contents: write

@@ -13,52 +13,109 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
-      - name: Install yt-dlp
-        run: python -m pip install -U yt-dlp
-      - name: Check HLS through normal yt-dlp session
+      - name: Install diagnostic tools
+        run: python -m pip install -U yt-dlp streamlink
+      - name: Compare normal yt-dlp and Streamlink access
         run: |
           python - <<'PY'
-          import sys
+          import json, os, re, select, shutil, signal, subprocess, sys, tempfile
           import yt_dlp
           from yt_dlp.version import __version__
           from yt_dlp.networking import Request
-          from yt_dlp.networking.exceptions import HTTPError
+          import streamlink
 
-          class QuietLogger:
+          URL = "https://www.dailymotion.com/embed/video/k5IzEKA6K34xZiEXbVm"
+
+          # Only report predefined diagnostics, never raw errors, URLs or tokens.
+          def classify(message):
+              statuses = sorted(set(re.findall(r"(?i)(?:HTTP(?: error| status|Error)?[: ]+|status(?: code)?[: ]+)([45][0-9]{2})", message)))
+              if statuses:
+                  return "HTTP " + ", ".join(statuses)
+              lower = message.lower()
+              for pattern, label in [
+                  ("forbidden", "Forbidden"),
+                  ("access denied", "Access denied"),
+                  ("unauthorized", "Unauthorized"),
+                  ("no playable streams", "No playable streams"),
+                  ("no video formats", "No video formats"),
+                  ("geo", "Possible geographic restriction"),
+                  ("timeout", "Timeout"),
+                  ("timed out", "Timeout"),
+                  ("ffmpeg", "FFmpeg-related error"),
+                  ("unable to download", "Unable to download"),
+                  ("offline", "Offline"),
+              ]:
+                  if pattern in lower:
+                      return label
+              return "Unclassified error (raw detail withheld)"
+
+          class Logger:
+              def __init__(self): self.messages = []
               def debug(self, msg): pass
-              def warning(self, msg): pass
-              def error(self, msg): pass
+              def warning(self, msg): self.messages.append(str(msg))
+              def error(self, msg): self.messages.append(str(msg))
 
           print("yt-dlp version:", __version__, flush=True)
-          with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "logger": QuietLogger(), "socket_timeout": 15, "noplaylist": True}) as ydl:
-              try:
-                  info = ydl.extract_info("https://www.dailymotion.com/embed/video/k5IzEKA6K34xZiEXbVm", download=False)
-              except Exception as error:
-                  print("Extraction failed:", type(error).__name__)
-                  sys.exit(1)
-              print("EXTRACTION_OK")
-              print("Live:", bool(info.get("is_live")))
-              formats = info.get("formats") or []
-              fmt = next((f for f in formats if f.get("manifest_url")), None)
-              print("HLS manifest present:", bool(fmt))
-              if not fmt:
-                  sys.exit(1)
-              try:
-                  # Use only the normal request context supplied by yt-dlp.
-                  # No proxy, IP spoofing, credentials, or access-control changes.
-                  headers = fmt.get("http_headers") or info.get("http_headers") or {}
-                  with ydl.urlopen(Request(fmt["manifest_url"], headers=headers)) as response:
-                      data = response.read(4096)
-                      valid = data.lstrip().startswith(b"#EXTM3U")
-                      print("Manifest HTTP:", response.status)
-                      print("HLS signature valid:", valid)
-                      if not valid:
-                          sys.exit(1)
-              except HTTPError as error:
-                  print("Manifest HTTP:", error.status)
-                  print("Access denied or request rejected; no retries.")
-                  sys.exit(1)
-              except Exception as error:
-                  print("Manifest request failed:", type(error).__name__)
-                  sys.exit(1)
+          print("Streamlink version:", streamlink.__version__, flush=True)
+          print("FFmpeg installed:", bool(shutil.which("ffmpeg")), flush=True)
+
+          def test_ytdlp():
+              logger = Logger()
+              with yt_dlp.YoutubeDL({"quiet": True, "logger": logger, "socket_timeout": 15, "noplaylist": True}) as ydl:
+                  try:
+                      info = ydl.extract_info(URL, download=False)
+                  except Exception as error:
+                      print("yt-dlp extraction FAILED:", type(error).__name__, classify(str(error) + " " + " ".join(logger.messages)), flush=True)
+                      return False
+                  print("yt-dlp extraction OK; live:", bool(info.get("is_live")), flush=True)
+                  fmt = next((f for f in info.get("formats", []) if f.get("manifest_url")), None)
+                  print("yt-dlp HLS manifest present:", bool(fmt), flush=True)
+                  if not fmt:
+                      return False
+                  try:
+                      with ydl.urlopen(Request(fmt["manifest_url"], headers=fmt.get("http_headers") or info.get("http_headers") or {})) as response:
+                          valid = response.read(4096).lstrip().startswith(b"#EXTM3U")
+                          print("yt-dlp manifest HTTP:", response.status, "valid HLS:", valid, flush=True)
+                          return valid
+                  except Exception as error:
+                      status = getattr(error, "status", None)
+                      print("yt-dlp manifest FAILED:", ("HTTP " + str(status)) if isinstance(status, int) else classify(str(error)), flush=True)
+                      return False
+
+          def test_streamlink():
+              # A normal playback opening, bounded to one short read.
+              # No proxy, identity changes, or workarounds for access restrictions.
+              with tempfile.TemporaryFile() as logs:
+                  p = subprocess.Popen([sys.executable, "-m", "streamlink", "--loglevel", "info", "--stdout", URL, "best"], stdout=subprocess.PIPE, stderr=logs, start_new_session=True)
+                  data = b""
+                  try:
+                      ready, _, _ = select.select([p.stdout], [], [], 40)
+                      if ready:
+                          data = os.read(p.stdout.fileno(), 1880)
+                  finally:
+                      if p.poll() is None:
+                          try:
+                              os.killpg(p.pid, signal.SIGTERM)
+                          except ProcessLookupError:
+                              pass
+                      try:
+                          p.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          os.killpg(p.pid, signal.SIGKILL)
+                          p.wait()
+                      p.stdout.close()
+                  logs.seek(0)
+                  log = logs.read().decode("utf-8", errors="replace")
+                  print("Streamlink recognized plugin:", "matching plugin dailymotion" in log.lower(), flush=True)
+                  print("Streamlink HLS-multi:", "hls-multi" in log.lower(), flush=True)
+                  print("Streamlink received media bytes:", len(data), flush=True)
+                  if not data:
+                      print("Streamlink FAILED:", classify(log), flush=True)
+                  return bool(data)
+
+          a = test_ytdlp()
+          b = test_streamlink()
+          print("SUMMARY: yt-dlp manifest =", "OK" if a else "FAIL", "; Streamlink playback =", "OK" if b else "FAIL", flush=True)
+          print("This test does not establish cross-IP portability or redistribution authorization.")
+          sys.exit(0 if a or b else 1)
           PY

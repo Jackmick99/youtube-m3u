@@ -15,36 +15,50 @@ jobs:
           python-version: '3.x'
       - name: Install yt-dlp
         run: python -m pip install -U yt-dlp
-      - name: Check public live metadata and HLS manifest
+      - name: Check HLS through normal yt-dlp session
         run: |
           python - <<'PY'
-          import json, subprocess, sys, urllib.request, urllib.error
-          url = "https://www.dailymotion.com/embed/video/k5IzEKA6K34xZiEXbVm"
-          p = subprocess.run([sys.executable, "-m", "yt_dlp", "--no-download", "--no-playlist", "--no-warnings", "--dump-single-json", url], capture_output=True, text=True, timeout=100)
-          if p.returncode:
-              print("EXTRACTION_FAILED (details suppressed to avoid exposing temporary URLs)")
-              sys.exit(1)
-          info = json.loads(p.stdout)
-          print("EXTRACTION_OK")
-          print("Live:", bool(info.get("is_live")))
-          formats = info.get("formats") or []
-          manifests = [f.get("manifest_url") for f in formats if f.get("manifest_url")]
-          print("Formats:", len(formats))
-          print("HLS manifest present:", bool(manifests))
-          if not manifests:
-              sys.exit(1)
-          try:
-              with urllib.request.urlopen(manifests[0], timeout=15) as response:
-                  data = response.read(4096)
-                  valid = data.lstrip().startswith(b"#EXTM3U")
-                  print("Manifest HTTP:", response.status)
-                  print("HLS signature valid:", valid)
-                  if not valid:
-                      sys.exit(1)
-          except urllib.error.HTTPError as error:
-              print("Manifest HTTP:", error.code)
-              sys.exit(1)
-          except Exception as error:
-              print("Manifest request failed:", type(error).__name__)
-              sys.exit(1)
+          import sys
+          import yt_dlp
+          from yt_dlp.version import __version__
+          from yt_dlp.networking import Request
+          from yt_dlp.networking.exceptions import HTTPError
+
+          class QuietLogger:
+              def debug(self, msg): pass
+              def warning(self, msg): pass
+              def error(self, msg): pass
+
+          print("yt-dlp version:", __version__, flush=True)
+          with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "logger": QuietLogger(), "socket_timeout": 15, "noplaylist": True}) as ydl:
+              try:
+                  info = ydl.extract_info("https://www.dailymotion.com/embed/video/k5IzEKA6K34xZiEXbVm", download=False)
+              except Exception as error:
+                  print("Extraction failed:", type(error).__name__)
+                  sys.exit(1)
+              print("EXTRACTION_OK")
+              print("Live:", bool(info.get("is_live")))
+              formats = info.get("formats") or []
+              fmt = next((f for f in formats if f.get("manifest_url")), None)
+              print("HLS manifest present:", bool(fmt))
+              if not fmt:
+                  sys.exit(1)
+              try:
+                  # Use only the normal request context supplied by yt-dlp.
+                  # No proxy, IP spoofing, credentials, or access-control changes.
+                  headers = fmt.get("http_headers") or info.get("http_headers") or {}
+                  with ydl.urlopen(Request(fmt["manifest_url"], headers=headers)) as response:
+                      data = response.read(4096)
+                      valid = data.lstrip().startswith(b"#EXTM3U")
+                      print("Manifest HTTP:", response.status)
+                      print("HLS signature valid:", valid)
+                      if not valid:
+                          sys.exit(1)
+              except HTTPError as error:
+                  print("Manifest HTTP:", error.status)
+                  print("Access denied or request rejected; no retries.")
+                  sys.exit(1)
+              except Exception as error:
+                  print("Manifest request failed:", type(error).__name__)
+                  sys.exit(1)
           PY

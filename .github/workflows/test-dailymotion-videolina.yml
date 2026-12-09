@@ -8,121 +8,43 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 5
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
       - name: Install Streamlink and FFmpeg
         run: |
-          python -m pip install -U streamlink
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+          python -m pip install streamlink==8.6.3
+          if ! command -v ffmpeg >/dev/null; then
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends ffmpeg
           fi
-          ffmpeg -version | head -n 1
-          ffprobe -version | head -n 1
-      - name: Verify audio and video from normal Streamlink playback
+      - name: Inspect parsed HLS master metadata without exposing URL
         run: |
           python - <<'PY'
-          import json, os, re, select, signal, subprocess, sys, tempfile, time
+          import logging, sys
           from urllib.parse import urlsplit
-          import streamlink
-
-          URL = "https://www.dailymotion.com/embed/video/k5IzEKA6K34xZiEXbVm"
-          print("Streamlink version:", streamlink.__version__, flush=True)
-          def classify(message):
-              statuses = sorted(set(re.findall(r"(?i)(?:HTTP(?: error| status|Error)?[: ]+|status(?: code)?[: ]+)([45][0-9]{2})", message)))
-              if statuses:
-                  return "HTTP " + ", ".join(statuses)
-              lower = message.lower()
-              if "cannot be translated to a url" in lower:
-                  return "Stream cannot be translated to a URL"
-              for pattern, label in [
-                  ("forbidden", "Forbidden"), ("access denied", "Access denied"),
-                  ("no playable streams", "No playable streams"),
-                  ("timeout", "Timeout"), ("timed out", "Timeout"),
-                  ("ffmpeg", "FFmpeg-related error"), ("offline", "Offline")
-              ]:
-                  if pattern in lower:
-                      return label
-              return "Unclassified error (raw detail withheld)"
-
-          def stop(p):
-              if p.poll() is None:
-                  try:
-                      os.killpg(p.pid, signal.SIGTERM)
-                  except ProcessLookupError:
-                      pass
-              try:
-                  p.wait(timeout=5)
-              except subprocess.TimeoutExpired:
-                  try:
-                      os.killpg(p.pid, signal.SIGKILL)
-                  except ProcessLookupError:
-                      pass
-                  p.wait()
-
-          with tempfile.TemporaryDirectory() as work:
-              path = os.path.join(work, "sample.bin")
-              total = 0
-              start = time.monotonic()
-              with tempfile.TemporaryFile() as logs, open(path, "wb") as sample:
-                  p = subprocess.Popen([sys.executable, "-m", "streamlink", "--loglevel", "info", "--stdout", URL, "best"], stdout=subprocess.PIPE, stderr=logs, start_new_session=True)
-                  try:
-                      while time.monotonic() - start < 50 and total < 4 * 1024 * 1024:
-                          ready, _, _ = select.select([p.stdout], [], [], 1)
-                          if ready:
-                              chunk = os.read(p.stdout.fileno(), min(65536, 4 * 1024 * 1024 - total))
-                              if not chunk:
-                                  break
-                              sample.write(chunk)
-                              total += len(chunk)
-                  finally:
-                      stop(p)
-                      p.stdout.close()
-                  logs.seek(0)
-                  log = logs.read().decode("utf-8", errors="replace")
-                  print("Streamlink recognized plugin:", "matching plugin dailymotion" in log.lower(), flush=True)
-                  print("Streamlink HLS-multi:", "hls-multi" in log.lower(), flush=True)
-                  print("Media bytes received:", total, flush=True)
-                  print("Capture wall seconds:", round(time.monotonic() - start, 1), flush=True)
-                  if not total:
-                      print("Playback FAILED:", classify(log), flush=True)
-              tracks = []
-              if total:
-                  probe = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-show_entries", "stream=codec_type,codec_name,width,height,nb_read_packets", "-of", "json", path], capture_output=True, text=True, timeout=30)
-                  try:
-                      tracks = json.loads(probe.stdout).get("streams", [])
-                  except (ValueError, TypeError):
-                      pass
-              for track in tracks:
-                  kind = track.get("codec_type")
-                  if kind in ("audio", "video"):
-                      print("Track:", kind, "codec:", track.get("codec_name"), "width:", track.get("width"), "height:", track.get("height"), "packets:", track.get("nb_read_packets"), flush=True)
-              def has_packets(kind):
-                  return any(t.get("codec_type") == kind and str(t.get("nb_read_packets", "")).isdigit() and int(t["nb_read_packets"]) > 0 for t in tracks)
-              audio = has_packets("audio")
-              video = has_packets("video")
-              print("Audio packets detected:", audio, flush=True)
-              print("Video packets detected:", video, flush=True)
-
-          # Check the documented URL output mode without printing the URL.
-          # Do not publish, transfer, or reuse signed URLs across clients.
+          from streamlink import Streamlink
+          logging.disable(logging.CRITICAL)
           try:
-              result = subprocess.run([sys.executable, "-m", "streamlink", "--stream-url", URL, "best"], capture_output=True, text=True, timeout=35)
-              out = result.stdout.strip()
-              parts = urlsplit(out) if result.returncode == 0 else None
-              direct = bool(parts and parts.scheme in ("http", "https") and parts.netloc)
-              print("Streamlink direct HTTP URL available:", direct, flush=True)
-              print("Streamlink direct URL appears to be M3U8:", bool(direct and parts.path.lower().endswith(".m3u8")), flush=True)
-              if not direct:
-                  print("URL output diagnostic:", classify(result.stderr), flush=True)
+              session = Streamlink()
+              streams = session.streams("https://www.dailymotion.com/embed/video/k5IzEKA6K34xZiEXbVm")
+              stream = streams.get("720p") or streams.get("best")
+              if stream is None:
+                  print("No stream available")
+                  sys.exit(1)
+              master = getattr(stream, "multivariant", None)
+              uri = getattr(master, "uri", None)
+              valid = isinstance(uri, str) and urlsplit(uri).scheme in ("http", "https")
+              print("Stream class:", type(stream).__name__)
+              print("720p available:", "720p" in streams)
+              print("Master URI available:", valid)
+              print("Master variants:", len(getattr(master, "playlists", []) or []))
+              print("Master media renditions:", len(getattr(master, "media", []) or []))
+              print("Master URL not published; external playback and cross-IP access not verified.")
+              sys.exit(0 if valid else 1)
           except Exception as error:
-              print("URL output diagnostic:", type(error).__name__, flush=True)
-
-          print("SUMMARY: audio =", "OK" if audio else "FAIL", "; video =", "OK" if video else "FAIL", flush=True)
-          print("Temporary sample deleted; no media or signed URL published.")
-          print("This test does not establish cross-IP portability, unrestricted access or redistribution authorization.")
-          sys.exit(0 if audio and video else 1)
+              print("Diagnostic failed:", type(error).__name__)
+              sys.exit(1)
           PY

@@ -20,31 +20,43 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends ffmpeg
           fi
-      - name: Inspect parsed HLS master metadata without exposing URL
+      - name: Test master manifest from an independent HTTP client
         run: |
           python - <<'PY'
-          import logging, sys
+          import logging, sys, urllib.request, urllib.error
           from urllib.parse import urlsplit
           from streamlink import Streamlink
           logging.disable(logging.CRITICAL)
           try:
-              session = Streamlink()
-              streams = session.streams("https://www.dailymotion.com/embed/video/k5IzEKA6K34xZiEXbVm")
+              streams = Streamlink().streams("https://www.dailymotion.com/embed/video/k5IzEKA6K34xZiEXbVm")
               stream = streams.get("720p") or streams.get("best")
-              if stream is None:
-                  print("No stream available")
-                  sys.exit(1)
               master = getattr(stream, "multivariant", None)
               uri = getattr(master, "uri", None)
               valid = isinstance(uri, str) and urlsplit(uri).scheme in ("http", "https")
-              print("Stream class:", type(stream).__name__)
-              print("720p available:", "720p" in streams)
-              print("Master URI available:", valid)
-              print("Master variants:", len(getattr(master, "playlists", []) or []))
-              print("Master media renditions:", len(getattr(master, "media", []) or []))
-              print("Master URL not published; external playback and cross-IP access not verified.")
-              sys.exit(0 if valid else 1)
+              print("Master URI available:", valid, flush=True)
+              print("720p available:", "720p" in streams, flush=True)
+              print("Master variants:", len(getattr(master, "playlists", []) or []), flush=True)
+              print("Master media renditions:", len(getattr(master, "media", []) or []), flush=True)
+              if not valid:
+                  sys.exit(1)
+              # A separate ordinary HTTP client on the same runner, no
+              # copied session headers, proxy or access-control workarounds.
+              try:
+                  with urllib.request.urlopen(uri, timeout=15) as response:
+                      data = response.read(262144).decode("utf-8-sig", errors="replace")
+                      is_hls = data.lstrip().startswith("#EXTM3U")
+                      print("Independent HTTP status:", response.status, flush=True)
+                      print("Valid HLS:", is_hls, flush=True)
+                      print("Variant entries:", sum(line.startswith("#EXT-X-STREAM-INF:") for line in data.splitlines()), flush=True)
+                      print("Audio rendition entries:", sum(line.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in line for line in data.splitlines()), flush=True)
+                      sys.exit(0 if is_hls else 1)
+              except urllib.error.HTTPError as error:
+                  print("Independent HTTP status:", error.code, flush=True)
+                  print("Request rejected; no retries or bypass attempts.", flush=True)
+                  sys.exit(1)
           except Exception as error:
-              print("Diagnostic failed:", type(error).__name__)
+              print("Diagnostic failed:", type(error).__name__, flush=True)
               sys.exit(1)
+          finally:
+              print("No manifest URL, token or media published. Same-runner test only; cross-IP access and authorization not established.", flush=True)
           PY

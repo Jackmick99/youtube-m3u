@@ -1,0 +1,54 @@
+name: Test Videolina alternate origin
+on:
+  push:
+    branches: [test-dailymotion-videolina]
+    paths: ['.github/workflows/test-videolina-legacy-origin.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check legacy public HLS endpoint
+        run: |
+          python3 - <<'PY'
+          import urllib.request, urllib.error, sys
+          url = "https://5bb65e9de3fdf.streamlock.net/live/Videolina/playlist.m3u8"
+          try:
+              with urllib.request.urlopen(url, timeout=15) as response:
+                  data = response.read(262144).decode("utf-8-sig", errors="replace")
+                  valid = data.lstrip().startswith("#EXTM3U")
+                  print("HTTP:", response.status)
+                  print("Valid HLS:", valid)
+                  if not valid:
+                      sys.exit(1)
+          except urllib.error.HTTPError as error:
+              print("HTTP:", error.code)
+              sys.exit(1)
+          except Exception as error:
+              print("Request failed:", type(error).__name__)
+              sys.exit(1)
+          PY
+      - name: Verify tracks if the public manifest is accessible
+        run: |
+          if ! command -v ffprobe >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          python3 - <<'PY'
+          import json, subprocess, sys
+          url = "https://5bb65e9de3fdf.streamlock.net/live/Videolina/playlist.m3u8"
+          try:
+              p = subprocess.run(["ffprobe","-v","error","-rw_timeout","15000000","-show_entries","stream=codec_type,codec_name,width,height","-of","json",url], capture_output=True, text=True, timeout=35)
+              tracks = json.loads(p.stdout).get("streams", [])
+              for t in tracks:
+                  print({k:t.get(k) for k in ("codec_type","codec_name","width","height")})
+              kinds = {t.get("codec_type") for t in tracks}
+              ok = p.returncode == 0 and {"audio","video"} <= kinds
+              print("Audio and video:", ok)
+              sys.exit(0 if ok else 1)
+          except Exception as error:
+              print("Probe failed:", type(error).__name__)
+              sys.exit(1)
+          PY

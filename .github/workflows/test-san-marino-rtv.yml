@@ -14,92 +14,93 @@ jobs:
         run: |
           python -m pip install playwright
           python -m playwright install --with-deps chromium
-          if ! command -v ffprobe >/dev/null; then
+          if ! command -v ffmpeg >/dev/null; then
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends ffmpeg
           fi
-      - name: Observe official public player and test playback
+      - name: Compare two official player sessions and test direct playback
         run: |
           python -u - <<'PY'
-          import json, subprocess, re
-          from urllib.parse import urlsplit
+          import json, subprocess, re, time
+          from urllib.parse import urlsplit, parse_qs, unquote
+          from datetime import datetime, timezone
           from playwright.sync_api import sync_playwright
           official = "https://www.sanmarinortv.sm/"
-          manifests = {}
-          def observe(response):
-              try:
-                  url = response.url
-                  mime = response.headers.get("content-type", "").lower()
-                  if ".m3u8" in urlsplit(url).path.lower() or "mpegurl" in mime:
-                      manifests[url] = response.status
-                      print("HLS response:", urlsplit(url).hostname, response.status, "query present:", bool(urlsplit(url).query), flush=True)
-              except Exception:
-                  pass
-          with sync_playwright() as p:
-              browser = p.chromium.launch()
+          def describe(url):
+              u = urlsplit(url)
+              raw = unquote(u.path + "?" + u.query)
+              signed = bool(re.search(r"(?:token|expires?|signature|policy|auth|hdnea|hmac|key-pair-id)\s*=",raw,re.I))
+              print("Host:",u.hostname,"query present:",bool(u.query),"signed URL markers:",signed)
+              exp = re.search(r"(?:^|[/&?])expires?=(\d{9,13})(?:[/&?]|$)",raw,re.I)
+              if exp:
+                  value = int(exp.group(1))
+                  if value > 10**12:
+                      value /= 1000
+                  print("Expiry UTC:",datetime.fromtimestamp(value,timezone.utc).isoformat(),"seconds remaining:",round(value-time.time()))
+              if not signed and not u.query and not u.username and not u.password:
+                  print("Observed unsigned URL:",url)
+              return signed or bool(u.query) or bool(u.username) or bool(u.password)
+          def collect(browser):
               context = browser.new_context()
-              context.on("response", observe)
+              found = {}
+              def observe(response):
+                  try:
+                      u = urlsplit(response.url)
+                      if u.hostname == "smrtvlive.b-cdn.net" and (u.path.lower().endswith(".m3u8") or "mpegurl" in response.headers.get("content-type","").lower()) and 200 <= response.status < 300:
+                          found[response.url] = response.status
+                  except Exception:
+                      pass
+              context.on("response",observe)
               page = context.new_page()
               try:
-                  response = page.goto(official, wait_until="domcontentloaded", timeout=35000)
-                  print("Official page HTTP:", response.status if response else "unknown")
-                  page.wait_for_timeout(5000)
-                  for attempt in range(2):
-                      if manifests:
-                          break
-                      for frame in list(page.frames):
-                          for pattern in [r"^Accetta tutti$", r"^Accetta$", r"^(Diretta TV|TV in diretta|Guarda la diretta|Live TV|Diretta)$", r"^(Play|Riproduci|Play video)$"]:
-                              try:
-                                  loc = frame.get_by_role("button", name=re.compile(pattern,re.I)).first
-                                  if loc.is_visible():
-                                      loc.click(timeout=2000)
-                              except Exception:
-                                  pass
-                          try:
-                              loc = frame.get_by_role("link", name=re.compile(r"^(Diretta TV|TV in diretta|Guarda la diretta|Live TV|Diretta)$",re.I)).first
-                              if loc.is_visible() and urlsplit(frame.url).hostname in ("www.sanmarinortv.sm","sanmarinortv.sm"):
-                                  loc.click(timeout=4000)
-                          except Exception:
-                              pass
+                  response = page.goto(official,wait_until="domcontentloaded",timeout=35000)
+                  print("Official page HTTP:",response.status if response else "unknown")
+                  page.wait_for_timeout(8000)
+                  if not found:
                       for frame in list(page.frames):
                           try:
                               frame.evaluate("() => { for (const v of document.querySelectorAll('video')) { v.muted=true; v.play().catch(()=>{}); } }")
                           except Exception:
                               pass
                       page.wait_for_timeout(12000)
-                  for frame in list(page.frames):
-                      try:
-                          states = frame.evaluate("() => Array.from(document.querySelectorAll('video')).map(v=>({playing:!v.paused, ready:v.readyState, time:v.currentTime, width:v.videoWidth, height:v.videoHeight}))")
-                          if states:
-                              print("Browser video states:",json.dumps(states))
-                      except Exception:
-                          pass
-                  print("Player frame hosts:",sorted({urlsplit(f.url).hostname or '(inline)' for f in page.frames}))
-              except Exception as e:
-                  print("Browser navigation error:",type(e).__name__)
+                  return next(iter(found),None)
               finally:
-                  browser.close()
-          print("Observed HLS manifests:",len(manifests))
-          for url, status in list(manifests.items())[:5]:
-              if not 200 <= status < 300:
-                  continue
-              print("Independent ffprobe host:",urlsplit(url).hostname)
+                  context.close()
+          def playback(url,label):
+              print("Direct FFmpeg playback:",label)
               try:
-                  result = subprocess.run(["ffprobe","-v","error","-rw_timeout","8000000","-show_entries","stream=codec_type,codec_name,width,height","-of","json",url],capture_output=True,text=True,timeout=22)
-                  if result.returncode == 0:
-                      streams=json.loads(result.stdout).get("streams",[])
-                      print("Independent streams:",json.dumps(streams))
-                      if any(s.get("codec_type")=="video" for s in streams):
-                          print("RESULT: independent video probe succeeded; longevity and permission not established.")
-                          raise SystemExit(0)
-                  else:
-                      err=result.stderr.lower()
-                      code=next((str(c) for c in (401,403,404,429,451) if str(c) in err),"other")
-                      print("Independent probe failed; HTTP code if detected:",code)
+                  r = subprocess.run(["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-rw_timeout","10000000","-i",url,"-map","0:v:0","-map","0:a:0","-t","20","-f","null","-"],capture_output=True,timeout=45)
+                  print("20-second audio/video decoding:",r.returncode==0)
+                  if r.returncode:
+                      err = r.stderr.decode(errors="replace")
+                      print("HTTP error if detected:",next((str(c) for c in (401,403,404,429,451) if str(c) in err),"other"))
+                  return r.returncode==0
               except subprocess.TimeoutExpired:
-                  print("Independent probe timed out")
-              except (ValueError,OSError) as e:
-                  print("Independent probe error:",type(e).__name__)
-          print("RESULT: independent video playback not confirmed.")
-          raise SystemExit(1)
+                  print("Playback timed out")
+                  return False
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              first = collect(browser)
+              if not first:
+                  print("No HLS URL observed in first session")
+                  raise SystemExit(1)
+              signed = describe(first)
+              if not signed:
+                  ok = playback(first,"first session")
+              else:
+                  print("Signed URL: not published or tested outside official player.")
+                  ok = None
+              time.sleep(60)
+              second = collect(browser)
+              browser.close()
+          if not second:
+              print("No HLS URL observed in second session")
+              raise SystemExit(1)
+          signed2 = describe(second)
+          print("Exact URL unchanged across sessions:",first==second)
+          if not signed and not signed2:
+              later = playback(first,"original URL after 60 seconds and fresh browser session")
+              print("RESULT: unsigned direct playback:",bool(ok and later),"same URL:",first==second)
+              raise SystemExit(0 if ok and later else 1)
+          print("RESULT: temporary/signed URL detected; fixed direct URL not established.")
           PY

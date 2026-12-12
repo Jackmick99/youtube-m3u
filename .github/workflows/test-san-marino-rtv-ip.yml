@@ -1,0 +1,170 @@
+name: Test San Marino RTV from two independent runners
+on:
+  push:
+    branches: [test-dailymotion-videolina]
+    paths: ['.github/workflows/test-san-marino-rtv-ip.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  receiver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Create ephemeral encryption key
+        run: |
+          umask 077
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$RUNNER_TEMP/receiver.pem" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/receiver.pem" -pubout -out "$RUNNER_TEMP/public.pem"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rtv-public-key
+          path: ${{ runner.temp }}/public.pem
+          retention-days: 1
+      - name: Install probe dependencies
+        run: |
+          python -m pip install cryptography
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+      - name: Receive encrypted test data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in {1..75}; do
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name rtv-encrypted-test --dir "$RUNNER_TEMP/rtv-in" >/dev/null 2>&1; then
+              echo "Encrypted test data received"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "No encrypted test data received"
+          exit 1
+      - name: Test unchanged URL from second runner
+        run: |
+          python -u - <<'PY'
+          import os,json,base64,subprocess,urllib.request,hashlib
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.fernet import Fernet
+          tmp=Path(os.environ["RUNNER_TEMP"])
+          envelope=json.loads((tmp/"rtv-in"/"sealed.json").read_text())
+          key=serialization.load_pem_private_key((tmp/"receiver.pem").read_bytes(),password=None)
+          secret=key.decrypt(base64.b64decode(envelope["key"]),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          data=json.loads(Fernet(secret).decrypt(envelope["data"].encode()))
+          try:
+              with urllib.request.urlopen("https://api.ipify.org",timeout=10) as r:
+                  fingerprint=hashlib.sha256(r.read().strip()).hexdigest()
+          except Exception:
+              fingerprint=None
+          different=(fingerprint!=data["ip_hash"]) if fingerprint and data["ip_hash"] else None
+          print("Different outbound IP confirmed:",different)
+          url=data["url"]
+          try:
+              r=subprocess.run(["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-rw_timeout","10000000","-i",url,"-map","0:v:0","-map","0:a:0","-t","10","-f","null","-"],capture_output=True,timeout=40)
+              err=r.stderr.decode(errors="replace")
+              print("Second-runner 10-second audio/video decoding:",r.returncode==0)
+              print("HTTP error if detected:",next((str(c) for c in (401,403,404,429,451) if str(c) in err),"none detected"))
+              if r.returncode==0 and different is True and data["baseline"]:
+                  print("RESULT: same unchanged URL worked from two different outbound IPs.")
+              elif r.returncode!=0 and different is True and data["baseline"]:
+                  print("RESULT: second IP playback failed; IP binding or another restriction possible.")
+              else:
+                  print("RESULT: cross-IP test inconclusive.")
+          except subprocess.TimeoutExpired:
+              print("RESULT: second-runner probe timed out.")
+          finally:
+              (tmp/"receiver.pem").unlink(missing_ok=True)
+              (tmp/"rtv-in"/"sealed.json").unlink(missing_ok=True)
+          PY
+  producer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Install browser and probe
+        run: |
+          python -m pip install playwright cryptography
+          python -m playwright install --with-deps chromium
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+      - name: Retrieve ephemeral public key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in {1..48}; do
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name rtv-public-key --dir "$RUNNER_TEMP/rtv-key" >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Receiver public key unavailable"
+          exit 1
+      - name: Observe public player and encrypt test data
+        run: |
+          python -u - <<'PY'
+          import os,json,base64,subprocess,urllib.request,hashlib
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.fernet import Fernet
+          found=[]
+          def observe(response):
+              try:
+                  u=urlsplit(response.url)
+                  if u.hostname=="smrtvlive.b-cdn.net" and (u.path.lower().endswith(".m3u8") or "mpegurl" in response.headers.get("content-type","").lower()) and 200<=response.status<300:
+                      found.append(response.url)
+              except Exception:
+                  pass
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              context=browser.new_context()
+              context.on("response",observe)
+              page=context.new_page()
+              response=page.goto("https://www.sanmarinortv.sm/",wait_until="domcontentloaded",timeout=35000)
+              print("Official page HTTP:",response.status if response else "unknown")
+              page.wait_for_timeout(8000)
+              if not found:
+                  for frame in list(page.frames):
+                      try:
+                          frame.evaluate("() => { for (const v of document.querySelectorAll('video')) { v.muted=true; v.play().catch(()=>{}); } }")
+                      except Exception:
+                          pass
+                  page.wait_for_timeout(12000)
+              browser.close()
+          if not found:
+              print("No public-player HLS response observed")
+              raise SystemExit(1)
+          url=found[0]
+          print("Official player HLS observed; URL not logged")
+          try:
+              r=subprocess.run(["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-rw_timeout","10000000","-i",url,"-map","0:v:0","-map","0:a:0","-t","10","-f","null","-"],capture_output=True,timeout=40)
+              baseline=r.returncode==0
+          except subprocess.TimeoutExpired:
+              baseline=False
+          print("First-runner 10-second audio/video decoding:",baseline)
+          if not baseline:
+              print("Baseline failed; stop without transferring URL")
+              raise SystemExit(1)
+          try:
+              with urllib.request.urlopen("https://api.ipify.org",timeout=10) as r:
+                  fingerprint=hashlib.sha256(r.read().strip()).hexdigest()
+          except Exception:
+              fingerprint=None
+          tmp=Path(os.environ["RUNNER_TEMP"])
+          pub=serialization.load_pem_public_key((tmp/"rtv-key"/"public.pem").read_bytes())
+          secret=Fernet.generate_key()
+          wrapped=pub.encrypt(secret,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          data=json.dumps({"url":url,"ip_hash":fingerprint,"baseline":baseline}).encode()
+          (tmp/"sealed.json").write_text(json.dumps({"key":base64.b64encode(wrapped).decode(),"data":Fernet(secret).encrypt(data).decode()}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rtv-encrypted-test
+          path: ${{ runner.temp }}/sealed.json
+          retention-days: 1

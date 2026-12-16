@@ -1,0 +1,54 @@
+name: JackTV stream check
+on:
+  push:
+    paths:
+      - '.github/workflows/jacktv-stream-check.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Install FFmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y ffmpeg
+      - name: Check manifests and decode
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import urllib.request, urllib.parse, re, subprocess, concurrent.futures, json
+          urls = ["https://raiuno1-dash-live.akamaized.net/dash/live/652296/raiuno1/manifest.mpd","https://raiuno2-dash-live.akamaized.net/dash/live/652298/raiuno2/manifest.mpd","https://raidue1-dash-live.akamaized.net/dash/live/662448/raidue1/manifest.mpd","https://raidue2-dash-live.akamaized.net/dash/live/662736/raidue2/manifest.mpd","https://raitre1-dash-live.akamaized.net/dash/live/663957/raitre1/manifest.mpd","https://raiquattro1-dash-live.akamaized.net/dash/live/663977/raiquattro1/manifest.mpd","https://raicinque1-dash-live.akamaized.net/dash/live/664003/raicinque1/manifest.mpd","https://raimovie1-dash-live.akamaized.net/dash/live/663983/raimovie1/manifest.mpd","https://raipremium1-dash-live.akamaized.net/dash/live/663979/raipremium1/manifest.mpd","https://raigulp1-dash-live.akamaized.net/dash/live/663985/raigulp1/manifest.mpd","https://raiyoyo1-dash-live.akamaized.net/dash/live/663949/raiyoyo1/manifest.mpd","https://rainews1-dash-live.akamaized.net/dash/live/663981/rainews1/manifest.mpd","https://raistoria1-dash-live.akamaized.net/dash/live/663959/raistoria1/manifest.mpd","https://raiscuola1-dash-live.akamaized.net/dash/live/663975/raiscuola1/manifest.mpd","https://raisportuno1-dash-live.akamaized.net/dash/live/663971/raisportuno1/manifest.mpd","https://visualradiodue3-live.akamaized.net/hls/live/2034078/visualradiodue3/visualradiodue3/playlist.m3u8","https://raievent10-elem-live.akamaized.net/hls/live/619189/raievent10/raievent10/playlist.m3u8"]
+          ua = 'Dalvik/2.1.0 (Linux; U; Android 14)'
+          def inspect(url, depth=0):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':ua}),timeout=10) as r:
+                  body=r.read(2000000).decode('utf-8','replace')
+                  base=r.geturl()
+              if '<MPD' in body or ':MPD' in body:
+                  if re.search(r'widevine|playready|edef8ba9|9a04f079|fairplay|<[^>]*ContentProtection',body,re.I):
+                      return 'DRM PRESENTE' if re.search(r'widevine|playready|edef8ba9|9a04f079|fairplay',body,re.I) else 'CIFRATURA/DRM DA VERIFICARE'
+                  return 'NESSUN DRM RILEVATO'
+              if '#EXTM3U' not in body: return 'MANIFEST NON VALIDO'
+              if re.search(r'KEYFORMAT="(?!identity)[^"]+|skd://|METHOD=SAMPLE-AES',body,re.I): return 'DRM POSSIBILE'
+              if re.search(r'#EXT-X-(?:SESSION-)?KEY:.*METHOD=(?!NONE)',body): return 'CIFRATO'
+              children=re.findall(r'#EXT-X-STREAM-INF:[^\n]*\n([^#\r\n]+)',body)
+              if children and depth<2:
+                  states=[inspect(urllib.parse.urljoin(base,x.strip()),depth+1) for x in children[:12]]
+                  return 'NESSUN DRM RILEVATO' if all(x=='NESSUN DRM RILEVATO' for x in states) and len(children)<=12 else 'DRM DA VERIFICARE: '+','.join(sorted(set(states)))
+              return 'NESSUN DRM RILEVATO'
+          def check(url):
+              try: drm=inspect(url)
+              except Exception as e: drm='DRM DA VERIFICARE: '+str(e)
+              status='DA VERIFICARE'
+              if drm=='NESSUN DRM RILEVATO':
+                  for timeout in (15,35):
+                      try:
+                          p=subprocess.run(['ffmpeg','-nostdin','-v','error','-xerror','-user_agent',ua,'-rw_timeout','5000000','-i',url,'-map','0:v:0','-map','0:a:0','-t','4','-f','null','-'],capture_output=True,text=True,timeout=timeout)
+                          if p.returncode==0: status='RIPRODUCIBILE'; break
+                          status='NON RIPRODUCIBILE NEL RUNNER: '+p.stderr[-350:].replace('\n',' ')
+                      except Exception as e: status='DA VERIFICARE: '+str(e)
+              elif drm=='DRM PRESENTE': status='NON RIPRODUCIBILE LIBERAMENTE (DRM)'
+              return url+' | '+status+' | '+drm
+          with concurrent.futures.ThreadPoolExecutor(max_workers=17) as ex:
+              for line in ex.map(check,urls): print(line,flush=True)
+          PY
